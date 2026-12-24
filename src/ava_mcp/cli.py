@@ -1055,6 +1055,16 @@ def _run_login(
     return 0
 
 
+def _detached_python_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    pkg_parent = str(Path(__file__).resolve().parents[1])
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if pkg_parent not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([pkg_parent, *parts]) if parts else pkg_parent
+    return env
+
+
 def spawn_detached_login(
     home: Path,
     perimeter: str,
@@ -1098,6 +1108,7 @@ def spawn_detached_login(
                 stdout=log_fd,
                 stderr=log_fd,
                 pass_fds=(lock.fileno(),),
+                env=_detached_python_env(),
                 start_new_session=True,
             )
         finally:
@@ -1372,6 +1383,69 @@ def format_cookie_env_value(cookie: str, fmt: str) -> str:
     return cookie
 
 
+def _terminate_child(proc: subprocess.Popen, grace_secs: float = 5.0) -> int:
+    if proc.poll() is not None:
+        return int(proc.returncode)
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        return int(proc.wait(timeout=grace_secs))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return int(proc.wait())
+
+
+def _run_watched_child(
+    command: List[str],
+    cookie_file: Path,
+    active_cookie: str,
+    url: str,
+    poll_interval: float = 5.0,
+    probe_interval: float = 60.0,
+) -> int:
+    proc = subprocess.Popen(command)
+    stop_requested = False
+
+    def _forward_signal(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+    prev_int = signal.signal(signal.SIGINT, _forward_signal)
+    last_probe = time.monotonic()
+    try:
+        while True:
+            try:
+                return int(proc.wait(timeout=poll_interval))
+            except subprocess.TimeoutExpired:
+                pass
+            if stop_requested:
+                return _terminate_child(proc)
+            disk_cookie = read_first_line(cookie_file)
+            if disk_cookie != active_cookie:
+                _terminate_child(proc)
+                return 0 if disk_cookie else 1
+            now = time.monotonic()
+            if probe_interval > 0 and (now - last_probe) >= probe_interval:
+                last_probe = now
+                if refused(session_status(active_cookie, url, timeout=3.0)):
+                    _terminate_child(proc)
+                    return 1
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
 def cmd_exec(args: argparse.Namespace) -> int:
     command = list(args.command)
     if command and command[0] == "--":
@@ -1400,6 +1474,8 @@ def cmd_exec(args: argparse.Namespace) -> int:
         os.environ.pop(var, None)
     if args.cookie_env:
         os.environ[args.cookie_env] = format_cookie_env_value(cookie, args.cookie_format)
+    if getattr(args, "watch_cookie", False):
+        return _run_watched_child(command, home / "session-cookie", cookie, probe_url(perimeter, probe_path))
     os.execvp(command[0], command)
     return 1
 
@@ -1465,6 +1541,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--cookie-format", choices=("json-header", "raw"), default="json-header")
     p_exec.add_argument("--unset-env", action="append", default=[], help="Env var to unset before exec (repeatable)")
     p_exec.add_argument("--wait", type=int, default=20, help="Seconds to wait for background sign-in (default: 20)")
+    p_exec.add_argument(
+        "--watch-cookie",
+        action="store_true",
+        help="Supervise child and exit when the saved session cookie rotates or expires",
+    )
     p_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command to exec (preceded by --)")
 
     return parser

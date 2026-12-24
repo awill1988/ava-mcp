@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -425,6 +426,24 @@ class TestAvaMcp(unittest.TestCase):
             self.assertIn("example.com", captured["cmd"])
             self.assertTrue(captured["kwargs"].get("start_new_session"))
             self.assertEqual(len(captured["kwargs"].get("pass_fds", ())), 1)
+            child_env = captured["kwargs"].get("env") or {}
+            pkg_parent = str(Path(ava_mcp.__file__).resolve().parents[1])
+            self.assertIn(pkg_parent, child_env.get("PYTHONPATH", "").split(os.pathsep))
+
+    def test_detached_python_env_resolves_module_without_ambient_pythonpath(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PYTHONPATH", None)
+            env = ava_mcp._detached_python_env()
+        proc = subprocess.run(
+            [sys.executable, "-m", "ava_mcp", "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("ava-mcp", proc.stdout)
 
     def test_keys_and_status_basic_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,6 +566,66 @@ class TestAvaMcp(unittest.TestCase):
             self.assertEqual(captured["argv"], ["uvx", "mcp-grafana@2.2.0"])
             self.assertEqual(json.loads(captured["cookie_env"]), {"Cookie": "IDCSessionToken=exec123"})
             self.assertFalse(captured["token_present"])
+
+    def test_exec_watch_cookie_terminates_child_on_cookie_rotation_and_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cookie_file = Path(tmp) / "session-cookie"
+            ava_mcp.write_private(cookie_file, "IDCSessionToken=initial")
+
+            class FakeProc:
+                def __init__(self, on_wait):
+                    self._on_wait = on_wait
+                    self.returncode = None
+                    self.terminated = False
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    if self.returncode is not None:
+                        return self.returncode
+                    self._on_wait()
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0)
+
+                def terminate(self):
+                    self.terminated = True
+                    self.returncode = 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            def rotate_cookie():
+                ava_mcp.write_private(cookie_file, "IDCSessionToken=rotated")
+
+            proc_rot = FakeProc(rotate_cookie)
+            with mock.patch.object(ava_mcp.subprocess, "Popen", return_value=proc_rot):
+                rc_rot = ava_mcp._run_watched_child(
+                    ["mcp-grafana"],
+                    cookie_file,
+                    "IDCSessionToken=initial",
+                    "https://staff.example.com/ops/grafana/api/health",
+                    poll_interval=0.01,
+                    probe_interval=60.0,
+                )
+            self.assertEqual(rc_rot, 0)
+            self.assertTrue(proc_rot.terminated)
+
+            ava_mcp.write_private(cookie_file, "IDCSessionToken=expiring")
+            proc_exp = FakeProc(lambda: None)
+            mono_vals = iter([0.0, 61.0])
+            with mock.patch.object(ava_mcp.subprocess, "Popen", return_value=proc_exp), mock.patch.object(
+                ava_mcp.time, "monotonic", side_effect=lambda: next(mono_vals)
+            ), mock.patch.object(ava_mcp, "session_status", return_value=303):
+                rc_exp = ava_mcp._run_watched_child(
+                    ["mcp-grafana"],
+                    cookie_file,
+                    "IDCSessionToken=expiring",
+                    "https://staff.example.com/ops/grafana/api/health",
+                    poll_interval=0.01,
+                    probe_interval=60.0,
+                )
+            self.assertEqual(rc_exp, 1)
+            self.assertTrue(proc_exp.terminated)
 
 
 if __name__ == "__main__":

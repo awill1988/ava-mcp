@@ -74,7 +74,7 @@ ava-mcp logout
 
 ### stdio MCP Server (`exec`)
 
-Inject the AVA cookie as a JSON header map into `GRAFANA_EXTRA_HEADERS` (e.g., for `mcp-grafana`):
+Inject the AVA cookie as a JSON header map into `GRAFANA_EXTRA_HEADERS` (e.g., for `mcp-grafana`). Pass `--watch-cookie` when running under a long-lived bridge supervisor so the child process exits cleanly whenever the saved session cookie rotates or expires:
 
 ```json
 {

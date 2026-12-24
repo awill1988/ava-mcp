@@ -20,7 +20,7 @@
         pkgs:
         pkgs.python3Packages.buildPythonApplication {
           pname = "ava-mcp";
-          version = "0.1.0";
+          version = "0.1.1";
           src = self;
           pyproject = true;
 
@@ -72,12 +72,38 @@
         system:
         let
           pkgs = import nixpkgs { inherit system; };
+          pkg = self.packages.${system}.ava-mcp;
         in
         {
-          tests = pkgs.runCommand "ava-mcp-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-            PYTHONPATH="${self}/src" python3 -m unittest discover -s "${self}/tests" -p 'test_*.py' -v
-            touch "$out"
-          '';
+          tests =
+            pkgs.runCommand "ava-mcp-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                ];
+              }
+              ''
+                PYTHONPATH="${self}/src" python3 -m unittest discover -s "${self}/tests" -p 'test_*.py' -v
+                tmpdir="$(mktemp -d)"
+                env -u PYTHONPATH AVA_MCP_BROWSER="${pkgs.coreutils}/bin/false" \
+                  "${pkg}/bin/ava-mcp" --state-dir "$tmpdir" login --detach \
+                  --perimeter https://staff.example.com --timeout 2
+                for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                  if grep -q "session:" "$tmpdir/sign-in.log" 2>/dev/null; then
+                    break
+                  fi
+                  sleep 0.2
+                done
+                cat "$tmpdir/sign-in.log"
+                if grep -q "No module named ava_mcp" "$tmpdir/sign-in.log"; then
+                  echo "detached login failed to import ava_mcp under Nix wrapper" >&2
+                  exit 1
+                fi
+                grep -q "session: failed" "$tmpdir/sign-in.log"
+                touch "$out"
+              '';
           format = pkgs.runCommand "ava-mcp-format" { nativeBuildInputs = [ pkgs.nixfmt-rfc-style ]; } ''
             nixfmt --check "${self}/flake.nix" </dev/null
             touch "$out"

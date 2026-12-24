@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ava-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "AWS Verified Access OAuth cookie manager and MCP server launcher"
 readme = "README.md"
 license = { text = "MIT" }
